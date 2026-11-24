@@ -18,21 +18,57 @@
 // added 2026-11-24 at the user's request: "like Fixed Range Volume Profile, but
 // the range is whatever the chart shows"): horizontal rows drawn ON THE PRICE
 // CHART, one per price band, starting from the right edge of the bars in view
-// (input "Rows start from"). The rows can also start from a vertical line the
-// user drags on the chart (added 2026-11-24, asked for by the user: "so I can
-// move them where I want"): input "Rows line", an interactive input.time. Pine
-// drawings themselves cannot be dragged; the line can, and each drag re-runs the
-// script. The line is a date, so it scrolls with the chart; when it is not set
-// or not among the bars in view, the rows fall back to the right edge and the
-// status cell says so. Horizontal only: the rows' prices are never moved.
-// Because the input uses confirm = true, TradingView asks for one click on the
-// chart every time the indicator is added, whichever "Rows start from" is set.
-// ROWS LINE CHECK (2026-11-24, AMEX:SPY 1D, saved version 22): compiled; with
-// "rows grow right" the rows started at the placed line and followed it when
-// the marker was dragged twice (to 15 May and 15 Sep 2026); the status cell
-// said "rows start at the dragged line". NOT checked: "rows grow left", the
-// fallback when the line is out of view or unset, the split colouring from a
-// line, and the clamp for rows reaching past the newest bar.
+// (input "Rows start from"). With the right edge, the rows can be pushed into
+// the empty space between the newest bar and the price scale (input "Shift rows
+// right of the newest bar", in bars; asked for by the user 2026-11-24 so the
+// rows sit "attached" to the right scale instead of over the latest candles).
+// Pine cannot read how wide that empty space is, so the shift is a bar count
+// the user sets to match their chart; it does not follow scrolling or a changed
+// right margin. When the newest bar is not in view the shift is not applied:
+// the rows then start at the last bar in view, which is at the scale already.
+// A draggable line (interactive input.time) was tried the same day and removed
+// at the user's request.
+// SHIFT CHECK (2026-11-24, AMEX:SPY 1D, 562 bars in view): compiled; with the
+// default 10 the rows started just right of the newest bar, with 200 they sat
+// against the price scale and clear of the candles, and the status cell named
+// the shift. NOT checked: zooming or scrolling afterwards, the newest bar out of
+// view, the split colouring with a shift, a shift wider than the empty space.
+// AFTER THE NEWEST BAR (default since 2026-11-24): the user then asked for rows
+// that keep the vertical extent of the price chart, i.e. true prices, and still
+// sit by the right scale. Both at once is not possible in Pine: a table can be
+// pinned to the screen but knows nothing of where prices are drawn, and a box
+// sits at true prices but only at bar coordinates. Measured the same day with a
+// throwaway script on AMEX:SPY 1D: chart.right_visible_bar_time returned the
+// newest bar's date (2026-11-24) while about nine months of empty space were
+// visible to its right, so a script cannot see that space or the scale's place.
+// The compromise: boxes at true prices that start two bars right of the newest
+// bar and grow RIGHT, into the empty space. They never cover candles, need no
+// number set by the user, and follow the zoom; they are cut off by the scale
+// when the empty space is narrower than the rows. When the newest bar is out
+// of view there is no empty space: the rows then grow leftwards from the last
+// bar in view, over the candles, and the status cell says so.
+// AFTER CHECK (2026-11-24, AMEX:SPY 1D): compiled; the rows started just right
+// of the newest bar, spanned the same height as the candles in view (473.94 to
+// 781.62) and stayed beside the newest bar after a zoom (466 then 537 bars in
+// view). NOT checked: the newest bar out of view, a narrow empty space, the
+// split colouring, any row's volume against an independent count.
+// FIXED ON SCREEN (the default for part of 2026-11-24, asked for by the user: "like the
+// table is attached, always in the same place, updating with the zoom"): Pine
+// drawings live at bar and price coordinates and cannot be pinned to the screen;
+// only a table can. So with "Rows start from" = "Fixed on screen" the same row
+// totals are drawn as a table: one table row per price band (highest on top),
+// PROFILE_COLS narrow cells per row, coloured from the right for the row's share
+// of the largest row (so lengths are rounded to 1/PROFILE_COLS steps). THE COST:
+// table rows sit at fixed screen heights and do NOT line up with the price
+// scale. Prices are read from the labels at the right (the top price of each
+// block of rows) and from the tooltip on a row's coloured cells.
+// FIXED CHECK (2026-11-24, AMEX:SPY 1D): compiled; the table appeared at the
+// right middle of the price chart with 8 price labels, and after a zoom it
+// stayed in place while its range and labels changed (626.11..781.62, then
+// 473.94..781.62). As expected the labels did not match the price scale beside
+// them. NOT checked: any row's length or colour against the box drawing, the
+// tooltips, the split colouring, the other two positions, row heights with
+// many rows or a short pane, and the run time of the 1,200 table cells.
 // Two colourings (input "Row colours"):
 //   - "Gradient by buy share" (default, asked for by the user "like the systemic
 //     stress colours"): one bar per row, its length = buy + sell of the band, its
@@ -411,8 +447,13 @@ string LAYOUT_SPLIT  = "Buy above zero, sell below"
 string GRP_PROFILE   = "Volume by price (visible range)"
 string SIDE_RIGHT    = "Right edge of the bars in view"
 string SIDE_LEFT     = "Left edge of the bars in view"
-string SIDE_LINE_R   = "The line I drag on the chart, rows grow right"
-string SIDE_LINE_L   = "The line I drag on the chart, rows grow left"
+string SIDE_AFTER    = "Just right of the newest bar, growing right (true prices)"
+string SIDE_FIXED    = "Fixed on screen (a table; rows do not line up with the price scale)"
+string FIX_MR        = "Right, middle"
+string FIX_TR        = "Right, top"
+string FIX_BR        = "Right, bottom"
+// Cells per row of the fixed-on-screen table: a row's length is rounded to this many steps.
+int    PROFILE_COLS  = 30
 // Pine's array size limit; more classified intrabars in view than this -> n/a.
 int    PROFILE_CAP   = 100000
 string ROWS_GRADIENT = "Gradient by buy share (green = buy-heavy, red = sell-heavy)"
@@ -465,15 +506,21 @@ int    profileRowsInput   = input.int(40, "Rows", minval = 5, maxval = 100, grou
      tooltip = "How many equal price bands the visible high-low range is cut into. Feel-chosen default.")
 float  profileWidthInput  = input.float(30.0, "Longest row (% of the bars in view)", minval = 5.0, maxval = 100.0, step = 5.0, group = GRP_PROFILE,
      tooltip = "How far the longest row reaches across the chart. Display only. Row lengths are rounded to whole bars, so with few bars in view short rows can vanish.")
-string profileSideInput   = input.string(SIDE_RIGHT, "Rows start from", options = [SIDE_RIGHT, SIDE_LEFT, SIDE_LINE_R, SIDE_LINE_L], group = GRP_PROFILE,
-     tooltip = "Right: rows grow leftwards from the newest bar in view, over the latest candles (raise Transparency if they hide them). Left keeps them away from the newest candles. The two 'line' choices start the rows at the 'Rows line' input below, which you can drag on the chart. Display only.")
+string profileSideInput   = input.string(SIDE_AFTER, "Rows start from", options = [SIDE_AFTER, SIDE_FIXED, SIDE_RIGHT, SIDE_LEFT], group = GRP_PROFILE,
+     tooltip = "Just right of the newest bar: rows at their true prices, growing into the empty space between the newest bar and the price scale; keep some empty space there (scroll the chart left a little) or the scale cuts them off. Fixed on screen: the rows are drawn as a table that stays in the same place when you scroll or zoom, but they do NOT line up with the price scale; read prices from the labels beside them. The two edge choices draw the rows at their true prices, tied to the bars. Right: rows grow leftwards from the newest bar in view, over the latest candles (raise Transparency if they hide them). Left keeps them away from the newest candles. Display only.")
 int    profileTranspInput = input.int(60, "Transparency (0 = solid)", minval = 0, maxval = 95, step = 5, group = GRP_PROFILE)
 string profileColorInput  = input.string(ROWS_GRADIENT, "Row colours", options = [ROWS_GRADIENT, ROWS_SPLIT], group = GRP_PROFILE,
      tooltip = "Gradient: one bar per row, coloured by how the row's volume splits: Buy colour = mostly buy, yellow = balanced, Sell colour = mostly sell. Split: the row is cut into a buy part and a sell part.")
 float  profileGradeInput  = input.float(5.0, "Full colour at this many points from 50% buy", minval = 1.0, maxval = 50.0, step = 1.0, group = GRP_PROFILE,
      tooltip = "Gradient only. With 5, a row is fully Buy colour at 55% buy or more and fully Sell colour at 45% buy or less. Raise it if most rows are full green or red, lower it if most are yellow. Fixed stops, not fitted to what is in view. Feel-chosen default.")
-int    profileAnchorInput = input.time(0, "Rows line (click the chart, then drag the line)", confirm = true, group = GRP_PROFILE,
-     tooltip = "Used only when 'Rows start from' is one of the two 'line' choices. Click the indicator on the chart to select it, then drag its vertical line. It is a date, so it scrolls with the chart; when it is not among the bars in view the rows are drawn from the right edge and the status cell says so. Display only.")
+int    profileShiftInput  = input.int(10, "Shift rows right of the newest bar (bars)", minval = 0, maxval = 490, group = GRP_PROFILE,
+     tooltip = "Right edge only. Moves the start of the rows this many bars into the empty space right of the newest bar, towards the price scale, so they do not cover the latest candles. Set it to about the number of empty bars you keep on the right; more than that and the rows are cut off by the scale. The script cannot read that empty space. Not applied when the newest bar is out of view. Display only. Feel-chosen default.")
+string profileFixPosInput    = input.string(FIX_MR, "Fixed on screen: position", options = [FIX_MR, FIX_TR, FIX_BR], group = GRP_PROFILE,
+     tooltip = "Where the fixed-on-screen rows sit on the price chart. The status cell is at the top right by default.")
+float  profileFixWidthInput  = input.float(15.0, "Fixed on screen: longest row (% of chart width)", minval = 3.0, maxval = 60.0, step = 1.0, group = GRP_PROFILE,
+     tooltip = "Display only. Feel-chosen default.")
+float  profileFixHeightInput = input.float(60.0, "Fixed on screen: height of all rows (% of pane height)", minval = 10.0, maxval = 95.0, step = 5.0, group = GRP_PROFILE,
+     tooltip = "Display only. TradingView may draw rows taller than asked when they would be too thin. Feel-chosen default.")
 
 // ===== FUNCTIONS =====
 // @function Default lower timeframe for the chart's timeframe (TradingView's
@@ -529,6 +576,15 @@ binProfile(array<float> closes, array<float> signed, array<float> buyRows, array
     outside
 
 // @function Table position constant for a position input string.
+// Colour for a row's buy share (0..100): Sell colour, yellow at 50, Buy colour.
+shareColor(float sharePct) =>
+    sharePct >= 50.0 ?
+         color.from_gradient(sharePct, 50.0, 50.0 + profileGradeInput, MID_COLOR, buyColorInput) :
+         color.from_gradient(sharePct, 50.0 - profileGradeInput, 50.0, sellColorInput, MID_COLOR)
+
+fixedPosition(string pos) =>
+    pos == FIX_TR ? position.top_right : pos == FIX_BR ? position.bottom_right : position.middle_right
+
 tablePosition(string pos) =>
     pos == POS_TL ? position.top_left : pos == POS_BR ? position.bottom_right : pos == POS_BL ? position.bottom_left : position.top_right
 
@@ -642,10 +698,6 @@ if isVisibleBar
     if na(firstVisIdx)
         firstVisIdx := bar_index
     lastVisIdx := bar_index
-// Last bar that opened at or before the dragged "Rows line" (na if none did).
-var int anchorIdx = na
-if time <= profileAnchorInput
-    anchorIdx := bar_index
 
 // ----- Smoothed delta -----
 // Built-ins run on every bar (never inside a conditional) so their history is
@@ -748,6 +800,7 @@ plot(hasData ? sellVolume : na, "Sell volume (estimate, true value)", display = 
 
 // ----- Volume by price rows (last bar; boxes on the price chart at true prices) -----
 var array<box> profileBoxes = array.new<box>()
+var table profTable = na
 // Row totals of the confirmed bars in view, kept across realtime ticks (varip is
 // not rolled back), with the range and counts they were computed for.
 varip array<float> cacheBuy  = array.new<float>()
@@ -794,45 +847,80 @@ if barstate.islast
             else
                 float rowHeight = (visHigh - visLow) / profileRowsInput
                 int   widthBars = math.max(1, int(math.round(visBars * profileWidthInput / 100.0)))
-                // Where the rows start and which way they grow. A line that is not
-                // among the bars in view falls back to the right edge (said below).
-                bool  lineMode   = profileSideInput == SIDE_LINE_R or profileSideInput == SIDE_LINE_L
-                bool  lineInView = lineMode and not na(anchorIdx) and anchorIdx >= firstVisIdx and anchorIdx <= lastVisIdx
-                bool  growLeft   = lineMode ? (lineInView ? profileSideInput == SIDE_LINE_L : true) : profileSideInput == SIDE_RIGHT
-                int   baseIdx    = lineInView ? anchorIdx : growLeft ? lastVisIdx : firstVisIdx
-                int   maxRight   = bar_index + 499
+                // bar_index here is the newest bar.
+                bool  newestInView = lastVisIdx == bar_index
+                bool  afterMode = profileSideInput == SIDE_AFTER
+                bool  fromRight = profileSideInput == SIDE_RIGHT or (afterMode and not newestInView)
+                int   leftBase  = afterMode and newestInView ? bar_index + 2 : firstVisIdx
+                int   maxRight  = bar_index + 490
+                // Shift into the empty space right of the newest bar, only when that
+                // bar is the last one in view (bar_index here is the newest bar).
+                int   rowShift  = profileSideInput == SIDE_RIGHT and newestInView ? profileShiftInput : 0
+                int   rightBase = lastVisIdx + rowShift
                 bool  gradientRows = profileColorInput == ROWS_GRADIENT
                 color buyFill   = color.new(buyColorInput, profileTranspInput)
                 color sellFill  = color.new(sellColorInput, profileTranspInput)
-                for r = 0 to profileRowsInput - 1
-                    float rowBuy = array.get(buyRows, r)
-                    float rowAll = rowBuy + array.get(sellRows, r)
-                    int   allLen = int(math.round(widthBars * rowAll / maxRow))
-                    int   buyLen = math.min(allLen, int(math.round(widthBars * rowBuy / maxRow)))
-                    float rowBot = visLow + r * rowHeight
-                    float rowTop = rowBot + rowHeight
-                    if gradientRows
-                        if allLen > 0
-                            float sharePct = 100.0 * rowBuy / rowAll
-                            color rowBase  = sharePct >= 50.0 ?
-                                 color.from_gradient(sharePct, 50.0, 50.0 + profileGradeInput, MID_COLOR, buyColorInput) :
-                                 color.from_gradient(sharePct, 50.0 - profileGradeInput, 50.0, sellColorInput, MID_COLOR)
-                            int rowLeft  = growLeft ? math.max(0, baseIdx - allLen) : baseIdx
-                            int rowRight = growLeft ? baseIdx : math.min(baseIdx + allLen, maxRight)
-                            array.push(profileBoxes, box.new(rowLeft, rowTop, rowRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = color.new(rowBase, profileTranspInput), force_overlay = true))
-                    else if buyLen > 0
-                        int buyLeft  = growLeft ? math.max(0, baseIdx - buyLen) : baseIdx
-                        int buyRight = growLeft ? baseIdx : math.min(baseIdx + buyLen, maxRight)
-                        array.push(profileBoxes, box.new(buyLeft, rowTop, buyRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = buyFill, force_overlay = true))
-                    if not gradientRows and allLen > buyLen
-                        int sellLeft  = growLeft ? math.max(0, baseIdx - allLen) : math.min(baseIdx + buyLen, maxRight)
-                        int sellRight = growLeft ? math.max(0, baseIdx - buyLen) : math.min(baseIdx + allLen, maxRight)
-                        array.push(profileBoxes, box.new(sellLeft, rowTop, sellRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = sellFill, force_overlay = true))
+                bool  fixedMode = profileSideInput == SIDE_FIXED
+                int   labelEvery = math.max(1, int(math.round(profileRowsInput / 8.0)))
+                if fixedMode
+                    // A table is the only thing Pine can pin to the screen. Rebuilt on
+                    // every run (an input change or a scroll/zoom restarts the script).
+                    if na(profTable)
+                        profTable := table.new(fixedPosition(profileFixPosInput), PROFILE_COLS + 1, profileRowsInput, bgcolor = na, frame_width = 0, border_width = 0, force_overlay = true)
+                        if labelEvery > 1
+                            for tr = 0 to profileRowsInput - 1 by labelEvery
+                                int mergeEnd = math.min(tr + labelEvery - 1, profileRowsInput - 1)
+                                if mergeEnd > tr
+                                    table.merge_cells(profTable, PROFILE_COLS, tr, PROFILE_COLS, mergeEnd)
+                    float cellW = profileFixWidthInput / PROFILE_COLS
+                    float cellH = profileFixHeightInput / profileRowsInput
+                    for tr = 0 to profileRowsInput - 1
+                        int   r      = profileRowsInput - 1 - tr
+                        float rowBuy = array.get(buyRows, r)
+                        float rowAll = rowBuy + array.get(sellRows, r)
+                        int   allLen = int(math.round(PROFILE_COLS * rowAll / maxRow))
+                        int   buyLen = math.min(allLen, int(math.round(PROFILE_COLS * rowBuy / maxRow)))
+                        float rowBot = visLow + r * rowHeight
+                        color rowFill = rowAll > 0 ? color.new(shareColor(100.0 * rowBuy / rowAll), profileTranspInput) : na
+                        string tip = rowAll > 0 ? str.tostring(rowBot, format.mintick) + " to " + str.tostring(rowBot + rowHeight, format.mintick) +
+                             ": buy " + volText(rowBuy) + ", sell " + volText(rowAll - rowBuy) + " (" + str.tostring(100.0 * rowBuy / rowAll, "#") + "% buy), estimate" : ""
+                        for c = 0 to PROFILE_COLS - 1
+                            int   fromEdge  = PROFILE_COLS - 1 - c
+                            color cellColor = fromEdge >= allLen ? na : gradientRows ? rowFill : fromEdge < buyLen ? buyFill : sellFill
+                            table.cell(profTable, c, tr, "", width = cellW, height = cellH, bgcolor = cellColor, tooltip = fromEdge < allLen ? tip : "")
+                        if tr % labelEvery == 0
+                            table.cell(profTable, PROFILE_COLS, tr, " " + str.tostring(rowBot + rowHeight, format.mintick), text_color = chart.fg_color,
+                                 text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_top, bgcolor = na)
+                else
+                    for r = 0 to profileRowsInput - 1
+                        float rowBuy = array.get(buyRows, r)
+                        float rowAll = rowBuy + array.get(sellRows, r)
+                        int   allLen = int(math.round(widthBars * rowAll / maxRow))
+                        int   buyLen = math.min(allLen, int(math.round(widthBars * rowBuy / maxRow)))
+                        float rowBot = visLow + r * rowHeight
+                        float rowTop = rowBot + rowHeight
+                        if gradientRows
+                            if allLen > 0
+                                float sharePct = 100.0 * rowBuy / rowAll
+                                color rowBase  = shareColor(sharePct)
+                                int rowLeft  = fromRight ? rightBase - allLen : leftBase
+                                int rowRight = fromRight ? rightBase : math.min(leftBase + allLen, maxRight)
+                                array.push(profileBoxes, box.new(rowLeft, rowTop, rowRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = color.new(rowBase, profileTranspInput), force_overlay = true))
+                        else if buyLen > 0
+                            int buyLeft  = fromRight ? rightBase - buyLen : leftBase
+                            int buyRight = fromRight ? rightBase : math.min(leftBase + buyLen, maxRight)
+                            array.push(profileBoxes, box.new(buyLeft, rowTop, buyRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = buyFill, force_overlay = true))
+                        if not gradientRows and allLen > buyLen
+                            int sellLeft  = fromRight ? rightBase - allLen : math.min(leftBase + buyLen, maxRight)
+                            int sellRight = fromRight ? rightBase - buyLen : math.min(leftBase + allLen, maxRight)
+                            array.push(profileBoxes, box.new(sellLeft, rowTop, sellRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = sellFill, force_overlay = true))
                 profileNote := "volume by price: bars in view only, " + str.tostring(visCovered) + " of " + str.tostring(visBars) + " have intrabar data" +
                      (visCovered < visBars ? " — INCOMPLETE" : "") + "\n" +
                      "  " + str.tostring(profileRowsInput) + " rows from " + str.tostring(visLow, format.mintick) + " to " + str.tostring(visHigh, format.mintick) +
                      ", longest row " + volText(maxRow) +
-                     (lineMode ? (lineInView ? "\n  rows start at the dragged line" : "\n  'Rows line' is not set or not among the bars in view — rows drawn from the right edge") : "") +
+                     (fixedMode ? "\n  rows are FIXED ON SCREEN: they do not line up with the price scale; each label = top price of the " + str.tostring(labelEvery) + " row(s) from it down" : "") +
+                     (afterMode ? (newestInView ? "\n  rows start just right of the newest bar, at true prices" : "\n  newest bar is out of view: rows grow leftwards from the last bar in view, at true prices") : "") +
+                     (rowShift > 0 ? "\n  rows start " + str.tostring(rowShift) + " bars right of the newest bar" : "") +
                      (gradientRows ? "\n  row colour = buy share: Sell colour at " + str.tostring(50.0 - profileGradeInput) + "% or less, yellow 50%, Buy colour at " + str.tostring(50.0 + profileGradeInput) + "% or more" : "") +
                      (liveIncluded ? "\n  includes the unfinished bar (provisional)" : "") +
                      (outsideCount > 0 ? "\n  " + str.tostring(outsideCount) + " intrabar close(s) outside that range not drawn" : "")
