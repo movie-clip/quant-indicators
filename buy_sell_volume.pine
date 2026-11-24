@@ -1,12 +1,73 @@
 // This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
 // © antonametov88
 //
-// Buy/Sell Volume (intrabar estimate) — one column pair per chart bar in its own
-// pane: estimated BUY volume above the zero line, estimated SELL volume below it.
+// Buy/Sell Volume (intrabar estimate) — per chart bar, estimated BUY volume and
+// estimated SELL volume as columns. Two layouts (input "Columns layout"):
+//   - "Strip at the bottom" (default since 2026-11-24, asked for by the user so the
+//     columns can share the price pane with the coloured price average): ONE
+//     column per bar rising from zero, held in the bottom part of the pane. Its
+//     full height is buy + sell; the lower part (Buy colour) is buy, the upper
+//     part (Sell colour) is sell stacked on top of it.
+//   - "Buy above zero, sell below": the original column pair around a zero line.
 // The bar is whatever the chart timeframe is: on D each column pair is one day's
 // volume, on W one week's. Written alongside volume_profile.pine, which is
 // unchanged: that script answers "at which PRICES did volume trade", this one
 // "how did each bar's volume split between up-moves and down-moves".
+//
+// VOLUME BY PRICE (input group "Volume by price (visible range)", on by default,
+// added 2026-11-24 at the user's request: "like Fixed Range Volume Profile, but
+// the range is whatever the chart shows"): horizontal rows drawn ON THE PRICE
+// CHART, one per price band, starting from the right edge of the bars in view
+// (input "Rows start from"). The rows can also start from a vertical line the
+// user drags on the chart (added 2026-11-24, asked for by the user: "so I can
+// move them where I want"): input "Rows line", an interactive input.time. Pine
+// drawings themselves cannot be dragged; the line can, and each drag re-runs the
+// script. The line is a date, so it scrolls with the chart; when it is not set
+// or not among the bars in view, the rows fall back to the right edge and the
+// status cell says so. Horizontal only: the rows' prices are never moved.
+// Because the input uses confirm = true, TradingView asks for one click on the
+// chart every time the indicator is added, whichever "Rows start from" is set.
+// ROWS LINE CHECK (2026-11-24, AMEX:SPY 1D, saved version 22): compiled; with
+// "rows grow right" the rows started at the placed line and followed it when
+// the marker was dragged twice (to 15 May and 15 Sep 2026); the status cell
+// said "rows start at the dragged line". NOT checked: "rows grow left", the
+// fallback when the line is out of view or unset, the split colouring from a
+// line, and the clamp for rows reaching past the newest bar.
+// Two colourings (input "Row colours"):
+//   - "Gradient by buy share" (default, asked for by the user "like the systemic
+//     stress colours"): one bar per row, its length = buy + sell of the band, its
+//     colour = the band's buy share, 100 * buy / (buy + sell): Sell colour at
+//     (50 - G)% or less, yellow at 50%, Buy colour at (50 + G)% or more, where
+//     G = "Full colour at this many points from 50%" (default 5, feel-chosen:
+//     with 10 nearly every SPY row came out yellow).
+//     The stops are fixed, not fitted to what is in view, so the same colour
+//     means the same share on every chart. A short row's share rests on little
+//     volume and is noisy.
+//   - "Split into buy and sell parts": the row is cut into a Buy-colour part and
+//     a Sell-colour part.
+//     range  = lowest low .. highest high of the chart bars currently in view
+//              (chart.left_visible_bar_time .. chart.right_visible_bar_time)
+//     rows   = that range cut into R equal bands (R = "Rows", default 40, feel-chosen)
+//     each intrabar of a bar in view puts its WHOLE volume into the band that
+//     holds its CLOSE, on the buy or sell side by the classification below
+//     row length = (buy + sell of the band) / (largest band) * W% of the bars in
+//                  view, rounded to whole bars; in the split colouring the buy
+//                  part is drawn from the anchor edge, the sell part continues it
+// A long row = much volume traded while the lower-timeframe candles closed in
+// that price band; its colour split = how much of it on rising vs falling
+// candles. The rows sit at true prices (unlike the ribbon's edges).
+// This is an ORIGINAL approximation, NOT TradingView's Volume Profile: the
+// built-in's row allocation was not read and is not reproduced, so the two will
+// differ. Giving a candle's whole volume to its close's band is the same
+// simplification volume_profile.pine makes. It inherits every limit of the
+// buy/sell estimate below (sample of the market, candle direction not aggressor).
+// It is REDRAWN ON EVERY SCROLL OR ZOOM, by design: it describes what is in view,
+// so it is not a fixed fact about any bar, and nothing may be derived from it.
+// If the unfinished bar is in view it is included and provisional. Bars in view
+// without intrabar data contribute nothing; the status cell says how many of
+// the bars in view are covered. More than 100,000 classified intrabars in view
+// -> n/a with the reason (Pine's array size limit), never a partial profile.
+// Unclassified and zero-volume intrabars are not in the profile.
 //
 // WHAT THIS COMPUTES:
 // For every chart bar, the lower-timeframe intrabars inside it are fetched with
@@ -85,8 +146,8 @@
 // units.
 //
 // PLACING IT ON THE CHART: this is an ordinary pane indicator, like
-// systemic_stress.pine: columns and line are plain plot() series and nothing is
-// drawn by the script onto the price chart. To see it against price, move the
+// systemic_stress.pine: columns and delta line are plain plot() series (only the
+// price average and its ribbon are forced onto the price chart). To see it against price, move the
 // whole indicator with TradingView's own controls (indicator "..." menu > Move to
 // > Existing pane above, then Pin to scale > a scale of its own). Columns and line
 // move together and share one scale, which can then be dragged like any other.
@@ -99,6 +160,15 @@
 // the auto-scale range. They need the indicator's scale left on AUTO, and they
 // change the drawing only, never a value. NOT observed: that transparent plots
 // are counted by auto-scale as intended.
+// In the strip layout those two inputs are ignored: the top anchor sits at
+// (largest buy + sell of the last 250 bars) / (strip height % / 100), so the
+// tallest recent column reaches ABOUT that share of the pane (TradingView adds
+// its own scale margins, and a delta line below zero takes some room), and the
+// bottom anchor sits at minus the largest drawn delta-line size. In the price
+// pane the indicator MUST be on a scale of its own ("No scale" or a separate
+// scale): pinned to the price scale, volume numbers would flatten the candles.
+// The script cannot detect or set that. Unclassified volume is not drawn in
+// either layout (Data Window and status cell only).
 //
 // THIS IS NOT TRUE BUY/SELL VOLUME. Every trade has a buyer and a seller. What is
 // usually meant is which side was the AGGRESSOR (lifted the offer or hit the bid),
@@ -244,8 +314,72 @@
 //   ribbon's status-cell line, bars with no smoothed delta, how ta.sma treats a
 //   na inside its window, and whether the default 2% width and 10-bar smoothing
 //   read well on other symbols and timeframes.
+// PERFORMANCE (measured 2026-11-24 with the Pine Editor's Profiler mode, AMEX:SPY
+// 1D, 8,513 bars, 100,000 intrabars; the Profiler's figures are estimates):
+//   Before: about 0.5 s per full run. 34% was the intrabar classification loop
+//   (100,000 passes), 18% was array.concat() appending each bar's intrabars to
+//   the stored arrays, about 4% drawing the rows, 2.7% the intrabar request.
+//   Changes made, following TradingView's "Profiling and optimization" page
+//   (store calculated values, optimise loops, reduce drawing work):
+//     - intrabars of confirmed bars in view are pushed straight into the stored
+//       arrays inside the loop; no per-bar concat, and nothing is collected for
+//       bars out of view;
+//     - the row totals of the confirmed bars are kept in varip arrays, so a
+//       realtime tick only adds the unfinished bar instead of re-binning
+//       everything (re-binned when the range, row count or stored count changes);
+//     - the gradient colouring draws one box per row instead of two.
+//   After (same chart, same day, gradient colouring): 434 ms per full run; the
+//   classification loop is now 42% (the same ~184 ms as before), the concat is
+//   gone, drawing the rows about 4%. "0.5 s" was all the Profiler showed for
+//   the earlier total, so the saving is roughly 10-20%, not more.
+//   NOT reducible in the script: every scroll or zoom re-runs the whole script
+//   (that is how the chart.*visible* variables work, as observed), and the loop
+//   must visit every intrabar. The lever left is fewer intrabars: a coarser
+//   "Lower-Timeframe Override" (15 or 30 on a daily chart) cuts the work roughly
+//   in proportion and covers more history, at the price of a coarser buy/sell
+//   classification. NOT measured: realtime tick cost before or after.
+// PROFILE CHECK (2026-11-24, AMEX:SPY 1D, agent driving the user's TradingView
+//   session): this file (with the check paragraphs shortened to pointers) was
+//   added as an unsaved copy with rows starting from the RIGHT edge: "Added to
+//   chart", no error, Buy- and Sell-colour rows drawn on the price chart. The
+//   default was then changed to the LEFT edge and the text saved to the user's
+//   script (shown there as version 18) and added to the chart: rows drew from
+//   the left edge. The status cell read "294 of 294" bars in view, 40 rows from
+//   626.11 to 781.62, longest row 189.443M; after the visible span changed it
+//   read 324 of 324 from 624.46, then 676 of 676 from 473.94 to 781.62, longest
+//   row 349.201M — so the rows do follow what is in view.
+//   Later the same day (saved to the user's script, the chart's instance
+//   updated, no error): rows start from the RIGHT edge by default again (asked
+//   for by the user), the gradient colouring and the changes under PERFORMANCE
+//   were added. Seen: one bar per row growing leftwards from the newest bar,
+//   mostly yellow with 10 points, a mix of green, yellow and orange with 5; the
+//   status cell's colour line. NOT checked for this revision: that any row's
+//   colour matches its buy share, the split colouring and the left edge after
+//   the change, and the varip cache on realtime ticks (the market was closed).
+//   NOT checked: any row's volume against an independent count, the split
+//   inside a row, every n/a path (cap, no data, no range), an unfinished bar in
+//   view, bars in view without intrabar data, scrolling far back, other row
+//   counts and widths, and other symbols or timeframes. Seen but not a script
+//   matter: the range is the high-low of the BARS in view, so when the price
+//   axis is dragged or zoomed by hand some rows fall outside the pane.
+// STRIP CHECK (2026-11-24, AMEX:SPY 1D, agent driving the user's TradingView
+//   session): this file (with this paragraph replaced by a one-line pointer)
+//   was first added as an unsaved copy: "Added to chart", no error. In a pane of
+//   its own, and then moved into a price pane (Move to > Existing pane above,
+//   where TradingView gave it a scale of its own), it drew one column per bar
+//   along the bottom, roughly a fifth of the pane high, Buy colour below and
+//   Sell colour above; the scale labels read 9.67M (column top) and 4.88M (buy)
+//   against a status cell saying buy 4.876M, sell 4.797M. The candles and the
+//   coloured price average kept the price scale. The test copy was removed and
+//   the same text saved to the user's script; its existing instance redrew as a
+//   strip with the new status-cell line.
+//   NOT checked: the "Buy above zero, sell below" option after this change,
+//   other strip heights, the strip with a magnified delta line or with the
+//   columns hidden, muted (flagged) bars in the strip, and the indicator pinned
+//   to the price scale (expected to flatten the candles).
 //@version=6
-indicator("Buy/Sell Volume (intrabar estimate)", shorttitle = "BuySellVol", overlay = false, format = format.volume)
+indicator("Buy/Sell Volume (intrabar estimate)", shorttitle = "BuySellVol", overlay = false, format = format.volume,
+     max_boxes_count = 500)
 
 // ===== CONSTANTS =====
 string GRP_DATA      = "Data"
@@ -272,6 +406,18 @@ int    RATIO_BARS    = 50
 float  SAMPLE_BELOW  = 0.9
 color  NEUTRAL_COLOR = color.new(color.gray, 30)
 color  HIDDEN_COLOR  = color.new(color.white, 100)
+string LAYOUT_STRIP  = "Strip at the bottom (sell stacked on buy)"
+string LAYOUT_SPLIT  = "Buy above zero, sell below"
+string GRP_PROFILE   = "Volume by price (visible range)"
+string SIDE_RIGHT    = "Right edge of the bars in view"
+string SIDE_LEFT     = "Left edge of the bars in view"
+string SIDE_LINE_R   = "The line I drag on the chart, rows grow right"
+string SIDE_LINE_L   = "The line I drag on the chart, rows grow left"
+// Pine's array size limit; more classified intrabars in view than this -> n/a.
+int    PROFILE_CAP   = 100000
+string ROWS_GRADIENT = "Gradient by buy share (green = buy-heavy, red = sell-heavy)"
+string ROWS_SPLIT    = "Split into buy and sell parts"
+color  MID_COLOR     = #f5c542
 
 // ===== INPUTS =====
 string ltfInput         = input.timeframe("", "Lower-Timeframe Override (blank = auto)", group = GRP_DATA,
@@ -307,6 +453,27 @@ float  sizeInput        = input.float(45.0, "Size (% of pane height, each side o
 string tablePosInput    = input.string(POS_TR, "Status cell position", options = [POS_TR, POS_TL, POS_BR, POS_BL], group = GRP_DISPLAY)
 color  buyColorInput    = input.color(#26a69a, "Buy", group = GRP_DISPLAY)
 color  sellColorInput   = input.color(#ef5350, "Sell", group = GRP_DISPLAY)
+// Appended last so the saved values of the inputs above keep their places.
+string layoutInput      = input.string(LAYOUT_STRIP, "Columns layout", options = [LAYOUT_STRIP, LAYOUT_SPLIT], group = GRP_DISPLAY,
+     tooltip = "Strip: one column per bar in the bottom part of the pane; lower part (Buy colour) = buy volume, upper part (Sell colour) = sell volume stacked on it, full height = buy + sell. Made for the price pane, with the indicator on a scale of its own. The other option is the original pair: buy above a zero line, sell below. Display only; no value changes.")
+float  stripPctInput    = input.float(20.0, "Strip height (% of pane height)", minval = 2.0, maxval = 90.0, step = 1.0, group = GRP_DISPLAY,
+     tooltip = "Strip layout only: about how much of the pane the tallest column of the last 250 bars takes. 'Zero line position' and 'Size' are ignored in the strip layout. Needs the indicator's scale on auto.")
+
+bool   showProfileInput   = input.bool(true, "Show buy/sell volume by price", group = GRP_PROFILE,
+     tooltip = "Horizontal rows on the price chart: how much of the estimated buy and sell volume traded in each price band, over the bars currently in view. Redrawn whenever you scroll or zoom. An approximation of this script's own, not TradingView's Volume Profile.")
+int    profileRowsInput   = input.int(40, "Rows", minval = 5, maxval = 100, group = GRP_PROFILE,
+     tooltip = "How many equal price bands the visible high-low range is cut into. Feel-chosen default.")
+float  profileWidthInput  = input.float(30.0, "Longest row (% of the bars in view)", minval = 5.0, maxval = 100.0, step = 5.0, group = GRP_PROFILE,
+     tooltip = "How far the longest row reaches across the chart. Display only. Row lengths are rounded to whole bars, so with few bars in view short rows can vanish.")
+string profileSideInput   = input.string(SIDE_RIGHT, "Rows start from", options = [SIDE_RIGHT, SIDE_LEFT, SIDE_LINE_R, SIDE_LINE_L], group = GRP_PROFILE,
+     tooltip = "Right: rows grow leftwards from the newest bar in view, over the latest candles (raise Transparency if they hide them). Left keeps them away from the newest candles. The two 'line' choices start the rows at the 'Rows line' input below, which you can drag on the chart. Display only.")
+int    profileTranspInput = input.int(60, "Transparency (0 = solid)", minval = 0, maxval = 95, step = 5, group = GRP_PROFILE)
+string profileColorInput  = input.string(ROWS_GRADIENT, "Row colours", options = [ROWS_GRADIENT, ROWS_SPLIT], group = GRP_PROFILE,
+     tooltip = "Gradient: one bar per row, coloured by how the row's volume splits: Buy colour = mostly buy, yellow = balanced, Sell colour = mostly sell. Split: the row is cut into a buy part and a sell part.")
+float  profileGradeInput  = input.float(5.0, "Full colour at this many points from 50% buy", minval = 1.0, maxval = 50.0, step = 1.0, group = GRP_PROFILE,
+     tooltip = "Gradient only. With 5, a row is fully Buy colour at 55% buy or more and fully Sell colour at 45% buy or less. Raise it if most rows are full green or red, lower it if most are yellow. Fixed stops, not fitted to what is in view. Feel-chosen default.")
+int    profileAnchorInput = input.time(0, "Rows line (click the chart, then drag the line)", confirm = true, group = GRP_PROFILE,
+     tooltip = "Used only when 'Rows start from' is one of the two 'line' choices. Click the indicator on the chart to select it, then drag its vertical line. It is a date, so it scrolls with the chart; when it is not among the bars in view the rows are drawn from the right edge and the status cell says so. Display only.")
 
 // ===== FUNCTIONS =====
 // @function Default lower timeframe for the chart's timeframe (TradingView's
@@ -332,6 +499,34 @@ intrabarDirection(float o, float c, float prevC, int prevDir) =>
     else if not na(prevC) and c < prevC
         result := -1
     result
+
+// @function Adds classified intrabar volumes to per-row buy and sell totals by
+//           the row holding each intrabar's close. Uses no global variables.
+// @param closes   Intrabar closes.
+// @param signed   Intrabar volume, > 0 = buy, < 0 = sell (same order as closes).
+// @param buyRows  Row totals to add buy volume to (modified in place).
+// @param sellRows Row totals to add sell volume to (modified in place).
+// @param lo       Bottom of row 0.
+// @param hi       Top of the last row.
+// @returns        How many closes were outside lo..hi and so not added.
+binProfile(array<float> closes, array<float> signed, array<float> buyRows, array<float> sellRows, float lo, float hi) =>
+    int outside = 0
+    int n       = array.size(closes)
+    int rows    = array.size(buyRows)
+    float h     = (hi - lo) / rows
+    if n > 0
+        for i = 0 to n - 1
+            float c = array.get(closes, i)
+            float v = array.get(signed, i)
+            if c < lo or c > hi
+                outside += 1
+            else
+                int r = math.min(rows - 1, int(math.floor((c - lo) / h)))
+                if v > 0
+                    array.set(buyRows, r, array.get(buyRows, r) + v)
+                else
+                    array.set(sellRows, r, array.get(sellRows, r) - v)
+    outside
 
 // @function Table position constant for a position input string.
 tablePosition(string pos) =>
@@ -374,6 +569,23 @@ float sellVolume    = 0.0
 float unknownVolume = 0.0
 int   skippedCount  = 0
 int   intrabarCount = chartOk and ltfOk ? array.size(ltfCloses) : 0
+// ----- Volume by price: which intrabars to keep -----
+// chart.*_visible_bar_time make the script run again on every scroll or zoom.
+// Intrabars of CONFIRMED bars in view go straight into the stored arrays (one
+// amortised push each; a per-bar array.concat measured 18% of the run time). An
+// unfinished bar in view goes into barCloses/barSigned instead and is added at
+// drawing time, so nothing is counted twice across realtime updates.
+bool isVisibleBar = time >= chart.left_visible_bar_time and time <= chart.right_visible_bar_time
+var array<float> profCloses = array.new<float>()
+var array<float> profSigned = array.new<float>()
+var bool  profCapHit  = false
+array<float> barCloses = array.new<float>()
+array<float> barSigned = array.new<float>()
+bool collectBar = showProfileInput and isVisibleBar and intrabarCount > 0
+bool storeBar   = collectBar and barstate.isconfirmed and array.size(profCloses) + intrabarCount <= PROFILE_CAP
+bool keepLive   = collectBar and not barstate.isconfirmed
+if collectBar and barstate.isconfirmed and not storeBar
+    profCapHit := true
 
 if intrabarCount > 0
     // Guarded: "for k = 0 to -1" would count DOWN and run twice.
@@ -393,6 +605,13 @@ if intrabarCount > 0
                 unknownVolume += v
             if direction != 0
                 prevDirection := direction
+                if v > 0
+                    if storeBar
+                        array.push(profCloses, c)
+                        array.push(profSigned, direction * v)
+                    else if keepLive
+                        array.push(barCloses, c)
+                        array.push(barSigned, direction * v)
             prevIntrabarClose := c
 
 bool  hasData       = intrabarCount > 0 and skippedCount < intrabarCount
@@ -406,6 +625,27 @@ bool  offTolerance  = not na(volumeRatio) and not na(typicalRatio) and typicalRa
      math.abs(volumeRatio / typicalRatio - 1.0) > toleranceInput / 100.0
 bool  isPartial     = hasData and (offTolerance or skippedCount > 0 or unknownVolume > 0)
 float delta         = hasData ? buyVolume - sellVolume : na
+
+// ----- Volume by price: the range in view -----
+var float visHigh     = na
+var float visLow      = na
+var int   firstVisIdx = na
+var int   lastVisIdx  = na
+var int   visBars     = 0
+var int   visCovered  = 0
+if isVisibleBar
+    visHigh := na(visHigh) ? high : math.max(visHigh, high)
+    visLow  := na(visLow) ? low : math.min(visLow, low)
+    visBars += 1
+    if hasData
+        visCovered += 1
+    if na(firstVisIdx)
+        firstVisIdx := bar_index
+    lastVisIdx := bar_index
+// Last bar that opened at or before the dragged "Rows line" (na if none did).
+var int anchorIdx = na
+if time <= profileAnchorInput
+    anchorIdx := bar_index
 
 // ----- Smoothed delta -----
 // Built-ins run on every bar (never inside a conditional) so their history is
@@ -447,13 +687,19 @@ float ribbonBot   = ribbonShown ? priceLine - ribbonHalf : na
 // Two fully transparent series that fix the pane's auto-scale range so the zero
 // line sits at zeroPosInput % of the pane and the largest recent value spans
 // sizeInput % of it. They carry no information.
-float columnPeak = showColumnsInput ? math.max(buyVolume, sellVolume) : 0.0
+// Strip layout: zero at the bottom, tallest recent column about stripPctInput %
+// of the pane; the zero-position and size inputs are not used.
+bool  isStrip    = layoutInput == LAYOUT_STRIP
+float columnPeak = showColumnsInput ? (isStrip ? buyVolume + sellVolume : math.max(buyVolume, sellVolume)) : 0.0
 float linePeak   = showLineInput ? nz(math.abs(deltaLineDrawn)) : 0.0
 float barPeak    = hasData ? math.max(columnPeak, linePeak) : 0.0
 float recentPeak = ta.highest(barPeak, PEAK_BARS)
 float scaleSpan  = recentPeak > 0 ? recentPeak / (sizeInput / 100.0) : na
-float anchorTop  = scaleSpan * (1.0 - zeroPosInput / 100.0)
-float anchorBot  = -scaleSpan * (zeroPosInput / 100.0)
+float stripColPeak  = ta.highest(hasData ? columnPeak : 0.0, PEAK_BARS)
+float stripLinePeak = ta.highest(hasData ? linePeak : 0.0, PEAK_BARS)
+float stripTop      = math.max(stripColPeak / (stripPctInput / 100.0), stripLinePeak)
+float anchorTop  = isStrip ? (stripTop > 0 ? stripTop : na) : scaleSpan * (1.0 - zeroPosInput / 100.0)
+float anchorBot  = isStrip ? (stripTop > 0 ? -stripLinePeak : na) : -scaleSpan * (zeroPosInput / 100.0)
 
 // ----- Coverage counters -----
 var int barCount       = 0
@@ -469,8 +715,12 @@ if hasData
 color buyColumnColor  = isPartial ? color.new(buyColorInput, MUTED_TRANSP) : buyColorInput
 color sellColumnColor = isPartial ? color.new(sellColorInput, MUTED_TRANSP) : sellColorInput
 
-plot(hasData and showColumnsInput ? buyVolume : na, "Buy volume (estimate)", color = buyColumnColor, style = plot.style_columns)
-plot(hasData and showColumnsInput ? -sellVolume : na, "Sell volume (estimate, negative)", color = sellColumnColor, style = plot.style_columns)
+plot(hasData and showColumnsInput and not isStrip ? buyVolume : na, "Buy volume (estimate)", color = buyColumnColor, style = plot.style_columns)
+plot(hasData and showColumnsInput and not isStrip ? -sellVolume : na, "Sell volume (estimate, negative)", color = sellColumnColor, style = plot.style_columns)
+// Strip layout: the full column (buy + sell) is drawn first in the Sell colour,
+// then buy over its lower part, so what stays visible on top is sell.
+plot(hasData and showColumnsInput and isStrip ? buyVolume + sellVolume : na, "Strip: buy + sell (column top; visible upper part = sell)", color = sellColumnColor, style = plot.style_columns)
+plot(hasData and showColumnsInput and isStrip ? buyVolume : na, "Strip: buy (lower part of column)", color = buyColumnColor, style = plot.style_columns)
 hline(0, "Zero", color = color.new(color.gray, 40), linestyle = hline.style_solid)
 // A grey x marks a bar with no intrabar data INSIDE the covered history. Bars
 // before coverage starts are not marked one by one: the status cell gives the date.
@@ -494,6 +744,98 @@ plot(delta, "Delta (buy - sell)", display = display.data_window)
 plot(volumeRatio, "Intrabar volume / bar volume", display = display.data_window, format = format.price, precision = 3)
 plot(typicalRatio, "Typical intrabar / bar volume", display = display.data_window, format = format.price, precision = 3)
 plot(hasData ? unknownVolume : na, "Unclassified volume", display = display.data_window)
+plot(hasData ? sellVolume : na, "Sell volume (estimate, true value)", display = display.data_window)
+
+// ----- Volume by price rows (last bar; boxes on the price chart at true prices) -----
+var array<box> profileBoxes = array.new<box>()
+// Row totals of the confirmed bars in view, kept across realtime ticks (varip is
+// not rolled back), with the range and counts they were computed for.
+varip array<float> cacheBuy  = array.new<float>()
+varip array<float> cacheSell = array.new<float>()
+varip float cacheLo      = na
+varip float cacheHi      = na
+varip int   cacheCount   = -1
+varip int   cacheOutside = 0
+string profileNote = ""
+if barstate.islast
+    while array.size(profileBoxes) > 0
+        box.delete(array.pop(profileBoxes))
+    if showProfileInput and chartOk and ltfOk
+        bool liveIncluded = isVisibleBar and not barstate.isconfirmed and array.size(barCloses) > 0
+        int  storedCount  = array.size(profCloses) + (liveIncluded ? array.size(barCloses) : 0)
+        if na(firstVisIdx)
+            profileNote := "volume by price: n/a — no loaded bar is in view"
+        else if profCapHit
+            profileNote := "volume by price: n/a — more than " + str.tostring(PROFILE_CAP) + " intrabars in view, zoom in"
+        else if storedCount == 0
+            profileNote := "volume by price: n/a — no intrabar data on the " + str.tostring(visBars) + " bars in view"
+        else if not (visHigh > visLow)
+            profileNote := "volume by price: n/a — the bars in view have no price range"
+        else
+            bool cacheOk = array.size(cacheBuy) == profileRowsInput and cacheLo == visLow and cacheHi == visHigh and
+                 cacheCount == array.size(profCloses)
+            if not cacheOk
+                cacheBuy     := array.new<float>(profileRowsInput, 0.0)
+                cacheSell    := array.new<float>(profileRowsInput, 0.0)
+                cacheOutside := binProfile(profCloses, profSigned, cacheBuy, cacheSell, visLow, visHigh)
+                cacheLo      := visLow
+                cacheHi      := visHigh
+                cacheCount   := array.size(profCloses)
+            array<float> buyRows  = array.copy(cacheBuy)
+            array<float> sellRows = array.copy(cacheSell)
+            int outsideCount = cacheOutside
+            if liveIncluded
+                outsideCount += binProfile(barCloses, barSigned, buyRows, sellRows, visLow, visHigh)
+            float maxRow = 0.0
+            for r = 0 to profileRowsInput - 1
+                maxRow := math.max(maxRow, array.get(buyRows, r) + array.get(sellRows, r))
+            if maxRow <= 0
+                profileNote := "volume by price: n/a — no classified volume inside the visible price range"
+            else
+                float rowHeight = (visHigh - visLow) / profileRowsInput
+                int   widthBars = math.max(1, int(math.round(visBars * profileWidthInput / 100.0)))
+                // Where the rows start and which way they grow. A line that is not
+                // among the bars in view falls back to the right edge (said below).
+                bool  lineMode   = profileSideInput == SIDE_LINE_R or profileSideInput == SIDE_LINE_L
+                bool  lineInView = lineMode and not na(anchorIdx) and anchorIdx >= firstVisIdx and anchorIdx <= lastVisIdx
+                bool  growLeft   = lineMode ? (lineInView ? profileSideInput == SIDE_LINE_L : true) : profileSideInput == SIDE_RIGHT
+                int   baseIdx    = lineInView ? anchorIdx : growLeft ? lastVisIdx : firstVisIdx
+                int   maxRight   = bar_index + 499
+                bool  gradientRows = profileColorInput == ROWS_GRADIENT
+                color buyFill   = color.new(buyColorInput, profileTranspInput)
+                color sellFill  = color.new(sellColorInput, profileTranspInput)
+                for r = 0 to profileRowsInput - 1
+                    float rowBuy = array.get(buyRows, r)
+                    float rowAll = rowBuy + array.get(sellRows, r)
+                    int   allLen = int(math.round(widthBars * rowAll / maxRow))
+                    int   buyLen = math.min(allLen, int(math.round(widthBars * rowBuy / maxRow)))
+                    float rowBot = visLow + r * rowHeight
+                    float rowTop = rowBot + rowHeight
+                    if gradientRows
+                        if allLen > 0
+                            float sharePct = 100.0 * rowBuy / rowAll
+                            color rowBase  = sharePct >= 50.0 ?
+                                 color.from_gradient(sharePct, 50.0, 50.0 + profileGradeInput, MID_COLOR, buyColorInput) :
+                                 color.from_gradient(sharePct, 50.0 - profileGradeInput, 50.0, sellColorInput, MID_COLOR)
+                            int rowLeft  = growLeft ? math.max(0, baseIdx - allLen) : baseIdx
+                            int rowRight = growLeft ? baseIdx : math.min(baseIdx + allLen, maxRight)
+                            array.push(profileBoxes, box.new(rowLeft, rowTop, rowRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = color.new(rowBase, profileTranspInput), force_overlay = true))
+                    else if buyLen > 0
+                        int buyLeft  = growLeft ? math.max(0, baseIdx - buyLen) : baseIdx
+                        int buyRight = growLeft ? baseIdx : math.min(baseIdx + buyLen, maxRight)
+                        array.push(profileBoxes, box.new(buyLeft, rowTop, buyRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = buyFill, force_overlay = true))
+                    if not gradientRows and allLen > buyLen
+                        int sellLeft  = growLeft ? math.max(0, baseIdx - allLen) : math.min(baseIdx + buyLen, maxRight)
+                        int sellRight = growLeft ? math.max(0, baseIdx - buyLen) : math.min(baseIdx + allLen, maxRight)
+                        array.push(profileBoxes, box.new(sellLeft, rowTop, sellRight, rowBot, border_color = chart.bg_color, border_width = 1, bgcolor = sellFill, force_overlay = true))
+                profileNote := "volume by price: bars in view only, " + str.tostring(visCovered) + " of " + str.tostring(visBars) + " have intrabar data" +
+                     (visCovered < visBars ? " — INCOMPLETE" : "") + "\n" +
+                     "  " + str.tostring(profileRowsInput) + " rows from " + str.tostring(visLow, format.mintick) + " to " + str.tostring(visHigh, format.mintick) +
+                     ", longest row " + volText(maxRow) +
+                     (lineMode ? (lineInView ? "\n  rows start at the dragged line" : "\n  'Rows line' is not set or not among the bars in view — rows drawn from the right edge") : "") +
+                     (gradientRows ? "\n  row colour = buy share: Sell colour at " + str.tostring(50.0 - profileGradeInput) + "% or less, yellow 50%, Buy colour at " + str.tostring(50.0 + profileGradeInput) + "% or more" : "") +
+                     (liveIncluded ? "\n  includes the unfinished bar (provisional)" : "") +
+                     (outsideCount > 0 ? "\n  " + str.tostring(outsideCount) + " intrabar close(s) outside that range not drawn" : "")
 
 // ----- Status cell (last bar): always present, "n/a — reason" when unavailable -----
 var table statusTable = table.new(tablePosition(tablePosInput), 1, 1, border_width = 1)
@@ -521,6 +863,8 @@ if barstate.islast
                  (offTolerance ? " — CHECK" : "")
             if not na(typicalRatio) and typicalRatio < SAMPLE_BELOW
                 statusText += "\ncolumns are a SAMPLE of the market, not all of it"
+            if showColumnsInput and isStrip
+                statusText += "\ncolumns: lower part = buy, upper part = sell, full height = buy + sell"
             if showLineInput and lineGainInput != 1.0
                 statusText += "\ndelta line drawn x" + str.tostring(lineGainInput) + " (true value in Data Window)"
             if ribbonShown
@@ -531,4 +875,6 @@ if barstate.islast
             if unknownVolume > 0
                 statusText += "\nunclassified " + volText(unknownVolume)
             statusColor := isPartial ? color.new(color.orange, 60) : color.new(color.black, 40)
+    if profileNote != ""
+        statusText += "\n" + profileNote
     table.cell(statusTable, 0, 0, statusText, text_color = color.white, bgcolor = statusColor, text_halign = text.align_left, text_size = size.small)
