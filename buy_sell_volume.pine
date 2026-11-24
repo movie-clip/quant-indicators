@@ -53,6 +53,33 @@
 // device (ORIGINAL, no external authority); the closest published idea is
 // Dormeier's Volume Price Confirmation Indicator (VWMA against SMA, in "Investing
 // with Volume Analysis"), which is NOT implemented here.
+//
+// DELTA RIBBON (PROTOTYPE, input "Delta ribbon around the price average", on by
+// default): the price average is drawn with a THICKNESS that follows the size of
+// the smoothed delta, whichever side it is on.
+//     strength(bar) = |smoothed delta| / highest |smoothed delta| of the last 250 bars   (0..1)
+//     drawn(bar)    = SMA of strength over M bars   (M = "Ribbon smoothing", default 10)
+//     halfWidth     = priceAverage * (ribbon max width % / 100) * drawn
+//     ribbon        = priceAverage - halfWidth .. priceAverage + halfWidth
+// Thick = the buy/sell imbalance over the last N bars is large compared with the
+// largest imbalance of the last 250 bars; thin = buy and sell volume are close to
+// balanced. Colour says WHICH side (Buy or Sell colour, as for the line);
+// thickness says HOW STRONGLY. The extra smoothing of the width is for looks only
+// (the user asked for a smoother ribbon): it removes the bar-to-bar jitter, at the
+// price of the width lagging the strength by about M/2 bars and no longer pinching
+// to nothing exactly where the smoothed delta crosses zero and the colour flips
+// (it only gets thin there). M = 1 turns it off. The unsmoothed strength stays in
+// the Data Window and the status cell. The default 10 is feel-chosen. This is this script's
+// own display device (ORIGINAL, no external authority). The ribbon's edges are
+// NOT price levels, support or resistance: only its thickness carries
+// information, and the max width (default 2% of price) is a look-and-feel choice.
+// Strength is relative to the trailing 250 bars only, so thickness years apart is
+// not comparable. It is built from the sampled intrabar delta, with all of that
+// estimate's limits. No smoothed delta on a bar (no intrabar data, or fewer than N
+// covered bars), or on any of the M bars the width is averaged over -> no ribbon
+// there, and the status cell says n/a. The first
+// version of this prototype used volume level for the thickness; the user asked
+// for delta instead.
 // Delta itself is never drawn on the price chart: a forced-overlay plot shares
 // the price scale (TradingView docs, visuals overview), and delta is in volume
 // units.
@@ -197,6 +224,8 @@
 //   - The revision's own paths: a bar actually flagged by the coverage
 //     tolerance, the lower-timeframe guard's n/a, a magnification other than 1,
 //     and how ta.median treats na values inside its window.
+//   - The delta ribbon (prototype) was added AFTER the checks above; what was
+//     observed of it is at RIBBON CHECK below.
 //   - The EMA option, the weekly (60-minute) and intraday paths, and any symbol
 //     other than SPY.
 //   - Realtime behaviour across a bar close, and whether values differ after a
@@ -205,6 +234,16 @@
 //     as intended, and that negative values read sensibly with format.volume.
 //   - How many bars the intrabar budget covers on other timeframes (on this
 //     chart: 1,288 of 6,513 daily bars, from 2021-10-07).
+// RIBBON CHECK (2026-11-23, BATS:SPY 1D, saved to the user's script, shown there
+//   as version 12): the delta-strength ribbon compiled with no error and a band
+//   in the Buy/Sell colours rendered around the price average on the price
+//   chart; the user confirmed "it works". The width smoothing was added after
+//   that: it compiled with no error (shown there as version 14) and the band
+//   still rendered; whether it LOOKS smoother was not judged (pane too narrow).
+//   NOT checked: that the thickness matches the stated formula on any bar, the
+//   ribbon's status-cell line, bars with no smoothed delta, how ta.sma treats a
+//   na inside its window, and whether the default 2% width and 10-bar smoothing
+//   read well on other symbols and timeframes.
 //@version=6
 indicator("Buy/Sell Volume (intrabar estimate)", shorttitle = "BuySellVol", overlay = false, format = format.volume)
 
@@ -251,6 +290,13 @@ float  lineGainInput    = input.float(1.0, "Delta line magnification (x)", minva
 color  lineColorInput   = input.color(#f5c542, "Delta line", group = GRP_LINE)
 bool   showPriceMaInput = input.bool(true, "Price average on the price chart, coloured by delta", group = GRP_LINE,
      tooltip = "Draws the moving average of the CLOSE (same length and type as the delta line) on the price chart. It is a real price level. Its colour is the sign of the smoothed delta on that bar: Buy colour above zero, Sell colour below, grey where delta is n/a.")
+
+bool   showRibbonInput  = input.bool(true, "Delta ribbon around the price average", group = GRP_LINE,
+     tooltip = "Prototype. Draws a band around the price average whose THICKNESS follows the size of the smoothed delta: thick where buying or selling has dominated strongly (compared with the last 250 bars), thin where they are close to balanced. Colour says which side. Only the thickness means something; the band's edges are not price levels.")
+float  ribbonPctInput   = input.float(2.0, "Ribbon max width (% of price, each side)", minval = 0.1, maxval = 20.0, step = 0.1, group = GRP_LINE,
+     tooltip = "How far the band reaches from the price average, each side, when the smoothed delta is at its largest size of the last 250 bars. Display only; raise it if the band is too thin to read.")
+int    ribbonSmoothInput = input.int(10, "Ribbon smoothing (bars)", minval = 1, maxval = 200, group = GRP_LINE,
+     tooltip = "Averages the ribbon's width over this many bars so it changes gradually instead of bar by bar. Higher = smoother but slower to react (lags by about half this many bars). 1 = no smoothing. Looks only; the unsmoothed delta strength stays in the Data Window.")
 
 bool   showColumnsInput = input.bool(true, "Show buy/sell columns", group = GRP_DISPLAY,
      tooltip = "Off: only the smoothed delta line is plotted. Useful when the indicator has been moved onto the price chart and the columns hide the candles.")
@@ -383,6 +429,20 @@ float priceEma   = ta.ema(close, lengthInput)
 float priceLine  = maTypeInput == MA_EMA ? priceEma : priceSma
 color priceColor = na(deltaLine) ? NEUTRAL_COLOR : deltaLine > 0 ? buyColorInput : deltaLine < 0 ? sellColorInput : NEUTRAL_COLOR
 
+// ----- Delta ribbon (prototype): thickness of the price average = delta strength -----
+// Size of the smoothed delta relative to its largest size over PEAK_BARS. Uses
+// only past and current bars. na smoothed delta -> na ribbon, never a zero width.
+float deltaAbs      = math.abs(deltaLine)
+float deltaAbsPeak  = ta.highest(deltaAbs, PEAK_BARS)
+float deltaStrength = deltaAbsPeak > 0 ? deltaAbs / deltaAbsPeak : na
+// Width smoothing, display only. ta.sma is na while any bar in its window is na,
+// so the ribbon starts only after ribbonSmoothInput bars of known strength.
+float strengthDrawn = ta.sma(deltaStrength, ribbonSmoothInput)
+float ribbonHalf    = priceLine * (ribbonPctInput / 100.0) * strengthDrawn
+bool  ribbonShown = showPriceMaInput and showRibbonInput
+float ribbonTop   = ribbonShown ? priceLine + ribbonHalf : na
+float ribbonBot   = ribbonShown ? priceLine - ribbonHalf : na
+
 // ----- Layout anchors (display only) -----
 // Two fully transparent series that fix the pane's auto-scale range so the zero
 // line sits at zeroPosInput % of the pane and the largest recent value spans
@@ -418,6 +478,9 @@ plotchar(hasData or coveredCount == 0 ? na : 0.0, "No intrabar data", char = "×
 
 plot(showLineInput ? deltaLineDrawn : na, "Smoothed delta (as drawn, magnified if set)", color = lineColorInput, linewidth = 2, style = plot.style_linebr)
 plot(showPriceMaInput ? priceLine : na, "Price average, coloured by smoothed delta", color = priceColor, linewidth = 2, force_overlay = true)
+ribbonTopPlot = plot(ribbonTop, "Delta ribbon top (not a price level)", color = HIDDEN_COLOR, display = display.pane, force_overlay = true)
+ribbonBotPlot = plot(ribbonBot, "Delta ribbon bottom (not a price level)", color = HIDDEN_COLOR, display = display.pane, force_overlay = true)
+fill(ribbonTopPlot, ribbonBotPlot, color = color.new(priceColor, 75), title = "Delta ribbon")
 
 plot(anchorTop, "Layout anchor (top)", color = HIDDEN_COLOR, display = display.pane, editable = false)
 plot(anchorBot, "Layout anchor (bottom)", color = HIDDEN_COLOR, display = display.pane, editable = false)
@@ -425,6 +488,8 @@ plot(anchorBot, "Layout anchor (bottom)", color = HIDDEN_COLOR, display = displa
 // Data Window only.
 plot(netSharePct, "Net share of volume over N bars (%)", display = display.data_window, format = format.price, precision = 1)
 plot(deltaLine, "Smoothed delta (true value)", display = display.data_window)
+plot(100.0 * deltaStrength, "Delta strength (% of 250-bar largest smoothed delta)", display = display.data_window, format = format.price, precision = 0)
+plot(100.0 * strengthDrawn, "Delta strength as drawn (ribbon width, smoothed)", display = display.data_window, format = format.price, precision = 0)
 plot(delta, "Delta (buy - sell)", display = display.data_window)
 plot(volumeRatio, "Intrabar volume / bar volume", display = display.data_window, format = format.price, precision = 3)
 plot(typicalRatio, "Typical intrabar / bar volume", display = display.data_window, format = format.price, precision = 3)
@@ -458,6 +523,9 @@ if barstate.islast
                 statusText += "\ncolumns are a SAMPLE of the market, not all of it"
             if showLineInput and lineGainInput != 1.0
                 statusText += "\ndelta line drawn x" + str.tostring(lineGainInput) + " (true value in Data Window)"
+            if ribbonShown
+                statusText += "\nribbon thickness = delta strength: " + (na(deltaStrength) ? "n/a — no smoothed delta" : str.tostring(100.0 * deltaStrength, "#") + "% of 250-bar largest") +
+                     (ribbonSmoothInput > 1 ? " (width drawn smoothed over " + str.tostring(ribbonSmoothInput) + " bars)" : "")
             if skippedCount > 0
                 statusText += "\n" + str.tostring(skippedCount) + " na intrabar(s) skipped"
             if unknownVolume > 0

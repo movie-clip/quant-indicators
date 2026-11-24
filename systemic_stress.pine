@@ -1,140 +1,415 @@
 // This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
 // © antonametov88
 //
-// "Systemic Stress" dashboard — an ORIGINAL approximation, not a reproduction of any
-// specific published indicator. You didn't have the source script/name for the panel
-// in your screenshot, so this builds a transparent, checkable version from standard
-// building blocks instead of guessing at someone else's exact formula:
+// "Systemic Stress" dashboard — an ORIGINAL approximation, not a reproduction of
+// any published indicator. The panel it imitates came from a screenshot whose
+// source script and name were not available, so this is a transparent version
+// built from standard blocks instead of a guess at someone else's formula.
+// It is NOT the ECB's CISS ("Composite Indicator of Systemic Stress", Holló,
+// Kremer and Lo Duca, ECB Working Paper 1426, 2012), which shares the words
+// "systemic stress" and nothing else: no formula here comes from that paper.
 //
-//   - VIX Percentile     : percentile rank of the VIX within its own recent history
-//   - COR1M Percentile   : percentile rank of Cboe's 1-Month S&P 500 Implied Correlation
-//                          Index (ticker COR1M) within its own recent history
-//   - Credit Percentile  : (extra, off-screen by default) percentile of a simple credit-
-//                          stress proxy built from HYG vs LQD (junk bonds vs investment
-//                          grade) — junk underperforming = credit stress rising
-//   - Systemic Stress    : weighted average of the percentiles above (weights are inputs)
-//   - Stress Impulse     : how much Systemic Stress has moved over the last N bars
-//                          (negative = stress easing, positive = stress building)
-//   - Market Regime      : label derived from thresholds on Systemic Stress
+// WHAT THIS COMPUTES (all on the chart's own timeframe):
+//     pct(x)          = ta.percentrank(x, L)          L = "Percentile Lookback", default 252
+//     VIX pct         = pct(close of the VIX symbol)
+//     COR1M pct       = pct(close of the COR1M symbol)
+//     creditRatio     = close(HYG) / close(LQD)
+//     creditStress    = -ta.roc(creditRatio, R)       R = "Credit Ratio Rate-of-Change Length", default 20
+//     Credit pct      = pct(creditStress)
+//     Systemic Stress = sum(weight_i * pct_i) / sum(weight_i)   over the parts with weight > 0
+//     Stress Impulse  = Systemic Stress - Systemic Stress N bars ago   (N default 5)
+//     Market Regime   = Calm / Normal / Elevated / Stressed by three thresholds on Systemic Stress
+// Every percentile is 0..100. 100 = the highest reading of its own last L bars.
 //
-// IMPORTANT CAVEATS:
-//   - COR1M may not be available on your TradingView plan/exchange feed. If it fails to
-//     resolve, this script excludes it and re-normalizes the remaining weights rather
-//     than erroring out — check the COR1M Percentile cell; if it stays blank, the symbol
-//     didn't resolve and you may need a different ticker/exchange prefix.
-//   - The specific weights, lookback, and regime thresholds are reasonable defaults, not
-//     a match to any specific published index — tune them to your taste, or swap this
-//     against the real source panel's numbers once you find it to calibrate.
-
+// HOW TO READ IT, AND WHAT IT DOES NOT SAY:
+//   - A percentile is RELATIVE to that series' own last L bars. After a quiet
+//     year a VIX of 20 can read as the 95th percentile; after a crisis year a
+//     VIX of 30 can read as the 40th. "Stressed" here means "high compared with
+//     the recent window", not "high in absolute terms". The raw value of each
+//     part is shown next to its percentile for that reason.
+//   - L is in BARS. 252 is about one trading year on a daily chart only. On a
+//     weekly chart it is almost five years, on an hourly chart a few weeks. The
+//     footnote in the table states the timeframe in use.
+//   - VIX and COR1M are both derived from S&P 500 option prices and tend to rise
+//     together, so the average counts related information twice. The credit
+//     part is the only one from a different market.
+//   - The credit part is a rate of change, not a level: it reads high while
+//     junk bonds are FALLING against investment grade, and returns to the middle
+//     once they stop falling, even if they stay low.
+//
+// SOURCE:
+//   - ta.percentrank and ta.roc are Pine built-ins. Per the Pine reference,
+//     percent rank is the percentage of the previous L values that are less than
+//     or equal to the current value; ROC is 100 * (x - x[R]) / x[R]. The
+//     reference wording was recalled, not re-read for this revision.
+//   - VIX is the Cboe Volatility Index; COR1M is the Cboe 1-Month Implied
+//     Correlation Index. Both are used as published closes, nothing recomputed.
+//   - HYG/LQD (high-yield against investment-grade bond ETF) as a credit-stress
+//     gauge is common practice with no single authority; using the inverted
+//     rate of change of that ratio is this script's own choice (ORIGINAL).
+//   - The weighted average of percentiles, the default weights (1, 1, 0.5), the
+//     lookback, the impulse and the regime thresholds (25 / 50 / 75) are all
+//     ORIGINAL and feel-chosen. None is derived from any source or fitted to
+//     any data, and no backtest stands behind the regime labels.
+//   - Code layout follows TradingView's Pine Script style guide (camelCase,
+//     "Input" suffix on inputs, SNAKE_CASE constants, section order constants >
+//     inputs > functions > calculations > visuals).
+//
+// DEGRADING VISIBLY (guardrail 5):
+//   - A part with weight > 0 that has no percentile (symbol did not resolve, no
+//     history, or still warming up) makes Systemic Stress, the impulse and the
+//     regime n/a, and the table names the missing part. Earlier versions of this
+//     script silently re-weighted the remaining parts, so a "Systemic Stress"
+//     made of the VIX alone looked exactly like the full one. That behaviour is
+//     still available as an explicit choice (input "If a weighted part has no
+//     data" = "Use the remaining parts"): the table then says PARTIAL and lists
+//     what is missing. A part is switched off on purpose by setting its weight
+//     to 0.
+//   - In "Use the remaining parts" mode the impulse is n/a whenever the set of
+//     parts differs between now and N bars ago: a change caused by a part
+//     appearing or dropping out is not a change in stress.
+//   - STALE data: when a requested symbol has no bar for a chart bar,
+//     request.security() repeats its last value. The script counts how many
+//     chart bars have passed since each symbol's own bar time last changed, and
+//     the table flags a part whose latest value is repeated ("STALE"). A stale
+//     value is flagged, not removed: it still enters the percentile and the
+//     average. Repeated values further back in the lookback window are not
+//     reported.
+//   - Regime thresholds that are not in rising order -> regime n/a with the
+//     reason, instead of a label from a broken ladder.
+//   - Only the Systemic Stress line is drawn by default (the user always hid the
+//     others). The part percentiles and the impulse stay in the table and the
+//     Data Window, and two Display inputs bring their lines back. The line is
+//     coloured green (0) through yellow (50) to red (100) by its own value: the
+//     colour repeats the height and carries no extra information. The stops are
+//     fixed and do NOT follow the regime thresholds, so line colour and regime
+//     label can disagree in shade if the thresholds are moved.
+//   - The table always shows all three parts with their weight, including the
+//     credit part (it carries weight 0.5 by default; before this revision its
+//     row was hidden by default while it still moved the result).
+//   - ignore_invalid_symbol = true is set, but docs/testing-methodology.md
+//     records that an unresolvable symbol can still stop the script with
+//     "Invalid symbol" at start. If that happens, the symbol input is wrong for
+//     this account; fix or replace it there.
+//
+// REPAINT: every request uses lookahead = barmerge.lookahead_off on the chart's
+// own timeframe, so closed bars use only data known at their close and do not
+// change. The developing bar's values move until it closes (the table says so
+// while that is the case). No signal or alert is derived here. Percentile
+// built-ins run on every bar, never inside a conditional (the previous version
+// called them inside a ternary, which Pine warns can give inconsistent history).
+//
+// SYMBOLS (guardrail 3): defaults are TVC:VIX, CBOE:COR1M, AMEX:HYG, AMEX:LQD.
+// See the compile check below for what was actually observed to resolve.
+//
+// COMPILE CHECK (2026-11-23, run by an agent driving the user's TradingView
+// session in a browser; method in docs/testing-methodology.md):
+//   This file's code, complete and unmodified, was pasted into a new unsaved
+//   script and added to an AMEX:SPY 1D chart: "Added to chart", no error. The
+//   test copy was then removed from the chart and not saved.
+//   Observed on the developing bar: all four default symbols returned data.
+//   Table: VIX Percentile 100.0 (raw 35.90, weight 1); COR1M Percentile 97.2
+//   (raw 36.05, weight 1); Credit Percentile 86.5 (raw ratio 0.74, weight 0.5);
+//   Systemic Stress 96.2 "all 3 weighted part(s)"; Stress Impulse 28.2; regime
+//   Stressed; footnote with "live bar: values can change until it closes".
+//   Hand check of the average from the displayed values:
+//   (100.0 * 1 + 97.2 * 1 + 86.5 * 0.5) / 2.5 = 96.18, shown as 96.2.
+//   That is the whole check. The percentiles themselves were NOT recomputed
+//   independently, and no n/a, PARTIAL, STALE, warm-up or threshold-order path
+//   was seen: on this chart every part had data and none was stale.
+//   Later revision (2026-11-24, same method, same chart, unsaved test copy
+//   removed afterwards): gradient line and "only Systemic Stress drawn by
+//   default" compiled with "Added to chart", no error. Observed: one line in
+//   the pane, coloured green-yellow at its lows through orange to red at its
+//   highs; the legend showed one value (96.2); the table was unchanged.
+//   NOT observed: the two "Plot ..." inputs switched on, the gradient switched
+//   off, and the line's colour below about 40 (the visible stretch stayed
+//   higher).
+// NOT VERIFIED:
+//   - That any reading of this dashboard has preceded or accompanied market
+//     stress. Nothing here has been tested against history.
+//   - How ta.percentrank treats na values inside its window, and exactly how
+//     many bars it needs before its first value (the table's warm-up count
+//     assumes about L bars; L + R for the credit part).
+//   - Whether the HYG and LQD closes are dividend-adjusted in the same way as
+//     the chart. Both pay monthly, so unadjusted ex-dividend steps largely
+//     offset in the ratio, but that was not measured.
+//   - The stale counter on a chart whose symbol trades on days or hours when
+//     the requested symbols do not (crypto, futures, extended hours), and
+//     intraday or weekly charts in general.
+//   - Realtime behaviour across a bar close.
 //@version=6
-indicator("Systemic Stress Dashboard (approximation)", overlay=false)
+indicator("Systemic Stress Dashboard (approximation)", shorttitle = "SysStress", overlay = false, format = format.price, precision = 1)
 
-// ============================= INPUTS =============================
-vixSymbol   = input.symbol("TVC:VIX",     title="VIX Symbol",   group="Data Sources")
-corSymbol   = input.symbol("CBOE:COR1M",  title="COR1M Symbol", group="Data Sources")
-creditLongSymbol  = input.symbol("AMEX:LQD", title="Investment-Grade Bond ETF", group="Data Sources")
-creditShortSymbol = input.symbol("AMEX:HYG", title="High-Yield Bond ETF",       group="Data Sources")
+// ===== CONSTANTS =====
+string GRP_DATA     = "Data Sources"
+string GRP_CALC     = "Calculation"
+string GRP_WEIGHTS  = "Weights"
+string GRP_REGIME   = "Regime Thresholds"
+string GRP_DISPLAY  = "Display"
+string POS_TR       = "top_right"
+string POS_TL       = "top_left"
+string POS_BR       = "bottom_right"
+string POS_BL       = "bottom_left"
+string MISSING_NA   = "Show n/a"
+string MISSING_REST = "Use the remaining parts (flagged PARTIAL)"
+string NAME_VIX     = "VIX"
+string NAME_COR     = "COR1M"
+string NAME_CREDIT  = "Credit"
+color  CALM_COLOR     = color.green
+color  NORMAL_COLOR   = color.blue
+color  ELEVATED_COLOR = color.orange
+color  STRESSED_COLOR = color.red
+color  WARN_COLOR     = color.new(color.orange, 55)
+color  NA_COLOR       = color.new(color.gray, 55)
+// Systemic Stress line gradient: LOW at 0, MID at 50, HIGH at 100. Display only.
+color  LOW_COLOR      = #26a69a
+color  MID_COLOR      = #f5c542
+color  HIGH_COLOR     = #ef5350
 
-percentileLookback = input.int(252, title="Percentile Lookback (bars)", group="Calculation",
-     tooltip="How much history each percentile rank is measured against. 252 ≈ 1 trading year on a daily chart.")
-creditRocLen = input.int(20, title="Credit Ratio Rate-of-Change Length", group="Calculation")
-impulseLen   = input.int(5,  title="Stress Impulse Lookback (bars)",     group="Calculation",
-     tooltip="Systemic Stress now minus Systemic Stress this many bars ago.")
+// ===== INPUTS =====
+// Order and titles of the inputs that existed before are kept, and new inputs
+// are appended at the end, so saved settings keep pointing at the same inputs.
+string vixSymbolInput     = input.symbol("TVC:VIX",    "VIX Symbol",   group = GRP_DATA)
+string corSymbolInput     = input.symbol("CBOE:COR1M", "COR1M Symbol", group = GRP_DATA,
+     tooltip = "Cboe 1-Month Implied Correlation Index. If your data plan does not carry it, its row shows n/a with the reason; set its weight to 0 to leave it out on purpose.")
+string lqdSymbolInput     = input.symbol("AMEX:LQD", "Investment-Grade Bond ETF", group = GRP_DATA)
+string hygSymbolInput     = input.symbol("AMEX:HYG", "High-Yield Bond ETF",       group = GRP_DATA)
 
-wVix    = input.float(1.0, title="Weight: VIX Percentile",    group="Weights")
-wCor    = input.float(1.0, title="Weight: COR1M Percentile",  group="Weights")
-wCredit = input.float(0.5, title="Weight: Credit Percentile", group="Weights")
+int    lookbackInput      = input.int(252, "Percentile Lookback (bars)", minval = 10, maxval = 2000, group = GRP_CALC,
+     tooltip = "How much history each percentile rank is measured against, in chart bars. 252 is about 1 trading year on a DAILY chart only; on a weekly chart it is almost 5 years. Feel-chosen default.")
+int    creditRocInput     = input.int(20, "Credit Ratio Rate-of-Change Length", minval = 1, maxval = 500, group = GRP_CALC,
+     tooltip = "Bars over which the fall of HYG/LQD is measured. Feel-chosen default.")
+int    impulseInput       = input.int(5, "Stress Impulse Lookback (bars)", minval = 1, maxval = 500, group = GRP_CALC,
+     tooltip = "Systemic Stress now minus Systemic Stress this many bars ago. Positive = stress building, negative = easing.")
 
-calmMax     = input.float(25, title="Calm  <",     group="Regime Thresholds")
-normalMax   = input.float(50, title="Normal <",     group="Regime Thresholds")
-elevatedMax = input.float(75, title="Elevated <",   group="Regime Thresholds")
+float  vixWeightInput     = input.float(1.0, "Weight: VIX Percentile",    minval = 0.0, step = 0.1, group = GRP_WEIGHTS,
+     tooltip = "0 leaves this part out on purpose. Feel-chosen default.")
+float  corWeightInput     = input.float(1.0, "Weight: COR1M Percentile",  minval = 0.0, step = 0.1, group = GRP_WEIGHTS,
+     tooltip = "0 leaves this part out on purpose. Feel-chosen default.")
+float  creditWeightInput  = input.float(0.5, "Weight: Credit Percentile", minval = 0.0, step = 0.1, group = GRP_WEIGHTS,
+     tooltip = "0 leaves this part out on purpose. Feel-chosen default.")
 
-showComponents = input.bool(false, title="Show Credit Stress Row Too", group="Display")
-tablePos       = input.string("top_right", title="Table Position", group="Display",
-     options=["top_right", "top_left", "bottom_right", "bottom_left"])
+float  calmMaxInput       = input.float(25, "Calm  <",    minval = 0.0, maxval = 100.0, group = GRP_REGIME,
+     tooltip = "The three thresholds must rise: Calm < Normal < Elevated. Otherwise the regime shows n/a. Feel-chosen defaults, not tested against history.")
+float  normalMaxInput     = input.float(50, "Normal <",   minval = 0.0, maxval = 100.0, group = GRP_REGIME)
+float  elevatedMaxInput   = input.float(75, "Elevated <", minval = 0.0, maxval = 100.0, group = GRP_REGIME)
 
-// ============================= DATA =============================
-vixClose = request.security(vixSymbol, timeframe.period, close, ignore_invalid_symbol = true)
-corClose = request.security(corSymbol, timeframe.period, close, ignore_invalid_symbol = true)
-lqdClose = request.security(creditLongSymbol,  timeframe.period, close, ignore_invalid_symbol = true)
-hygClose = request.security(creditShortSymbol, timeframe.period, close, ignore_invalid_symbol = true)
+bool   plotPartsInput     = input.bool(false, "Plot the VIX, COR1M and Credit percentile lines", group = GRP_DISPLAY,
+     tooltip = "Off (default): only the Systemic Stress line is drawn. The table and the Data Window show every part either way.")
+string tablePosInput      = input.string(POS_TR, "Table Position", options = [POS_TR, POS_TL, POS_BR, POS_BL], group = GRP_DISPLAY)
 
-// ============================= COMPONENT PERCENTILES =============================
-vixPct = na(vixClose) ? na : ta.percentrank(vixClose, percentileLookback)
-corPct = na(corClose) ? na : ta.percentrank(corClose, percentileLookback)
+string missingModeInput   = input.string(MISSING_NA, "If a weighted part has no data", options = [MISSING_NA, MISSING_REST], group = GRP_CALC,
+     tooltip = "Show n/a: Systemic Stress is n/a until every part with weight above 0 has a percentile; the table names what is missing. Use the remaining parts: average what is available and mark the result PARTIAL. A partial reading is not comparable with a full one.")
+bool   plotImpulseInput   = input.bool(false, "Plot the Stress Impulse line", group = GRP_DISPLAY,
+     tooltip = "Off (default): the impulse is shown in the table and the Data Window only.")
+bool   gradientInput      = input.bool(true, "Colour the Systemic Stress line green to red", group = GRP_DISPLAY,
+     tooltip = "Green at 0, yellow at 50, red at 100. The colour repeats the line's own height, it adds no information. Off = plain red line.")
 
-// Credit stress proxy: when junk bonds (HYG) underperform investment grade (LQD), the
-// ratio HYG/LQD falls — that's credit stress rising, so we invert its rate of change.
-creditRatio    = (na(hygClose) or na(lqdClose)) ? na : hygClose / lqdClose
-creditRawStress = na(creditRatio) ? na : -ta.roc(creditRatio, creditRocLen)
-creditPct       = na(creditRawStress) ? na : ta.percentrank(creditRawStress, percentileLookback)
+// ===== FUNCTIONS =====
+// @function Chart bars since a requested symbol's own bar time last changed.
+//           0 = the symbol printed a new bar on this chart bar; na = no data.
+// @param t  The requested symbol's bar time (may be na).
+barsSinceUpdate(int t) =>
+    var int count = na
+    if na(t)
+        count := na
+    else if na(t[1]) or t != t[1]
+        count := 0
+    else
+        count += 1
+    count
 
-// ============================= SYSTEMIC STRESS (weighted, auto-renormalized) =============================
-wVixEff    = na(vixPct)    ? 0.0 : wVix
-wCorEff    = na(corPct)    ? 0.0 : wCor
-wCreditEff = na(creditPct) ? 0.0 : wCredit
+// @function Number of bars so far on which a series had a value.
+validBars(float x) =>
+    var int count = 0
+    if not na(x)
+        count += 1
+    count
 
-sumWeights = wVixEff + wCorEff + wCreditEff
-weightedSum = (na(vixPct) ? 0.0 : vixPct * wVixEff) + (na(corPct) ? 0.0 : corPct * wCorEff) + (na(creditPct) ? 0.0 : creditPct * wCreditEff)
+// @function A number as text with one decimal, "n/a" when missing.
+numText(float x) =>
+    na(x) ? "n/a" : str.tostring(x, "0.0")
 
-systemicStress = sumWeights > 0 ? weightedSum / sumWeights : na
+// @function The note shown next to one part: why it is n/a, or its weight and staleness.
+partNote(float weight, float raw, float pct, int valid, int needed, int stale) =>
+    string note = ""
+    if na(raw) and valid == 0
+        note := "n/a — no data for this symbol"
+    else if na(raw)
+        note := "n/a — no value on this bar"
+    else if na(pct)
+        note := "n/a — warming up, " + str.tostring(valid) + " of about " + str.tostring(needed) + " bars"
+    else
+        note := "raw " + str.tostring(raw, "0.00")
+        if stale > 0
+            note += " — STALE, no new bar for " + str.tostring(stale) + " chart bar(s)"
+    (weight > 0 ? "weight " + str.tostring(weight) : "weight 0, not used") + " · " + note
 
-// ============================= STRESS IMPULSE =============================
-stressImpulse = na(systemicStress) or na(systemicStress[impulseLen]) ? na : systemicStress - systemicStress[impulseLen]
+// @function Table position constant for a position input string.
+tablePosition(string pos) =>
+    pos == POS_TL ? position.top_left : pos == POS_BR ? position.bottom_right : pos == POS_BL ? position.bottom_left : position.top_right
 
-// ============================= MARKET REGIME =============================
-regimeLabel = na(systemicStress) ? "N/A" :
-     systemicStress < calmMax ? "Calm" :
-     systemicStress < normalMax ? "Normal" :
-     systemicStress < elevatedMax ? "Elevated" : "Stressed"
+// @function Appends a name to a comma-separated list.
+addName(string list, string name) =>
+    list == "" ? name : list + ", " + name
 
-regimeColor = na(systemicStress) ? color.gray :
-     systemicStress < calmMax ? color.new(color.green, 0) :
-     systemicStress < normalMax ? color.new(color.blue, 0) :
-     systemicStress < elevatedMax ? color.new(color.orange, 0) : color.new(color.red, 0)
+// ===== CALCULATIONS =====
+// ----- Data: close and bar time of each symbol, chart timeframe, no lookahead -----
+[vixClose, vixTime] = request.security(vixSymbolInput, timeframe.period, [close, time],
+     ignore_invalid_symbol = true, lookahead = barmerge.lookahead_off)
+[corClose, corTime] = request.security(corSymbolInput, timeframe.period, [close, time],
+     ignore_invalid_symbol = true, lookahead = barmerge.lookahead_off)
+[lqdClose, lqdTime] = request.security(lqdSymbolInput, timeframe.period, [close, time],
+     ignore_invalid_symbol = true, lookahead = barmerge.lookahead_off)
+[hygClose, hygTime] = request.security(hygSymbolInput, timeframe.period, [close, time],
+     ignore_invalid_symbol = true, lookahead = barmerge.lookahead_off)
 
-// ============================= PLOTS =============================
-// Own pane below the chart (percentiles are 0-100, a different scale than price, so this
-// can't sensibly overlay on the price chart itself).
-plot(systemicStress, title="Systemic Stress",   color=color.red,    linewidth=2)
-plot(vixPct,         title="VIX Percentile",    color=color.blue)
-plot(corPct,         title="COR1M Percentile",  color=color.purple)
-plot(creditPct,      title="Credit Percentile", color=color.teal,   display = showComponents ? display.all : display.data_window)
-plot(stressImpulse,  title="Stress Impulse",    color=color.orange)
+int vixStale    = barsSinceUpdate(vixTime)
+int corStale    = barsSinceUpdate(corTime)
+int lqdStale    = barsSinceUpdate(lqdTime)
+int hygStale    = barsSinceUpdate(hygTime)
+int creditStale = math.max(nz(lqdStale), nz(hygStale))
 
-hline(calmMax,     "Calm / Normal",     color=color.gray, linestyle=hline.style_dotted)
-hline(normalMax,   "Normal / Elevated", color=color.gray, linestyle=hline.style_dotted)
-hline(elevatedMax, "Elevated / Stressed", color=color.gray, linestyle=hline.style_dotted)
-hline(0,           "Zero (impulse ref)", color=color.gray, linestyle=hline.style_dashed)
+// ----- Component percentiles -----
+// Built-ins run on every bar, unconditionally; a na input simply gives na out.
+float vixPct = ta.percentrank(vixClose, lookbackInput)
+float corPct = ta.percentrank(corClose, lookbackInput)
 
-bgcolor(na(systemicStress) ? na : systemicStress >= elevatedMax ? color.new(color.red, 90) : na, title="Stressed regime shading")
+// Credit stress: junk bonds (HYG) underperforming investment grade (LQD) makes
+// HYG/LQD fall, so the rate of change is inverted: falling ratio = rising stress.
+float creditRatio  = lqdClose > 0 ? hygClose / lqdClose : na
+float creditStress = -ta.roc(creditRatio, creditRocInput)
+float creditPct    = ta.percentrank(creditStress, lookbackInput)
 
-// ============================= TABLE (mimics the panel in the screenshot) =============================
-var table dash = table.new(
-     tablePos == "top_right" ? position.top_right : tablePos == "top_left" ? position.top_left : tablePos == "bottom_right" ? position.bottom_right : position.bottom_left,
-     2, 6, border_width = 1)
+int vixValid    = validBars(vixClose)
+int corValid    = validBars(corClose)
+int creditValid = validBars(creditRatio)
 
-fmt(x) => na(x) ? "n/a" : str.tostring(x, "#.#")
+// ----- Systemic Stress -----
+bool vixWanted    = vixWeightInput > 0
+bool corWanted    = corWeightInput > 0
+bool creditWanted = creditWeightInput > 0
+bool vixUsed      = vixWanted and not na(vixPct)
+bool corUsed      = corWanted and not na(corPct)
+bool creditUsed   = creditWanted and not na(creditPct)
+
+int wantedCount = (vixWanted ? 1 : 0) + (corWanted ? 1 : 0) + (creditWanted ? 1 : 0)
+int usedCount   = (vixUsed ? 1 : 0) + (corUsed ? 1 : 0) + (creditUsed ? 1 : 0)
+// Which parts are in the average on this bar, as one number, so a change of the
+// set between two bars can be detected.
+int usedMask    = (vixUsed ? 1 : 0) + (corUsed ? 2 : 0) + (creditUsed ? 4 : 0)
+
+float weightSum   = (vixUsed ? vixWeightInput : 0.0) + (corUsed ? corWeightInput : 0.0) + (creditUsed ? creditWeightInput : 0.0)
+float weightedSum = (vixUsed ? vixPct * vixWeightInput : 0.0) + (corUsed ? corPct * corWeightInput : 0.0) +
+     (creditUsed ? creditPct * creditWeightInput : 0.0)
+
+bool  isComplete     = wantedCount > 0 and usedCount == wantedCount
+bool  isPartial      = usedCount > 0 and usedCount < wantedCount
+bool  allowPartial   = missingModeInput == MISSING_REST
+float systemicStress = weightSum > 0 and (isComplete or (isPartial and allowPartial)) ? weightedSum / weightSum : na
+
+// ----- Stress Impulse -----
+// na when the set of parts differs between the two bars compared.
+float stressBefore  = systemicStress[impulseInput]
+bool  sameParts     = usedMask == usedMask[impulseInput]
+float stressImpulse = sameParts ? systemicStress - stressBefore : na
+
+// ----- Market Regime -----
+bool   thresholdsOk = calmMaxInput < normalMaxInput and normalMaxInput < elevatedMaxInput
+string regimeLabel  = not thresholdsOk ? "n/a — thresholds not in rising order" : na(systemicStress) ? "n/a" :
+     systemicStress < calmMaxInput ? "Calm" : systemicStress < normalMaxInput ? "Normal" :
+     systemicStress < elevatedMaxInput ? "Elevated" : "Stressed"
+color  regimeColor  = not thresholdsOk or na(systemicStress) ? NA_COLOR :
+     systemicStress < calmMaxInput ? CALM_COLOR : systemicStress < normalMaxInput ? NORMAL_COLOR :
+     systemicStress < elevatedMaxInput ? ELEVATED_COLOR : STRESSED_COLOR
+bool   isStressed   = thresholdsOk and systemicStress >= elevatedMaxInput
+
+// ===== VISUALS =====
+// Own pane: percentiles are 0..100, a different scale from price.
+// The line's colour follows its own value on each bar: green (low) through
+// yellow (50) to red (high). Fixed 0 / 50 / 100 stops, independent of the regime
+// thresholds.
+color stressColor = not gradientInput ? color.red : systemicStress <= 50 ?
+     color.from_gradient(systemicStress, 0, 50, LOW_COLOR, MID_COLOR) : color.from_gradient(systemicStress, 50, 100, MID_COLOR, HIGH_COLOR)
+plot(systemicStress, "Systemic Stress",   color = stressColor,  linewidth = 2)
+plot(vixPct,         "VIX Percentile",    color = color.blue,   display = plotPartsInput ? display.all : display.data_window)
+plot(corPct,         "COR1M Percentile",  color = color.purple, display = plotPartsInput ? display.all : display.data_window)
+plot(creditPct,      "Credit Percentile", color = color.teal,   display = plotPartsInput ? display.all : display.data_window)
+plot(stressImpulse,  "Stress Impulse",    color = color.orange, display = plotImpulseInput ? display.all : display.data_window)
+
+hline(calmMaxInput,     "Calm / Normal",       color = color.gray, linestyle = hline.style_dotted)
+hline(normalMaxInput,   "Normal / Elevated",   color = color.gray, linestyle = hline.style_dotted)
+hline(elevatedMaxInput, "Elevated / Stressed", color = color.gray, linestyle = hline.style_dotted)
+hline(0,                "Zero (impulse ref)",  color = color.gray, linestyle = hline.style_dashed)
+
+bgcolor(isStressed ? color.new(STRESSED_COLOR, 90) : na, title = "Stressed regime shading")
+
+// Data Window only: raw inputs and data health.
+plot(vixClose,     "VIX (raw close)",                 display = display.data_window, precision = 2)
+plot(corClose,     "COR1M (raw close)",               display = display.data_window, precision = 2)
+plot(creditRatio,  "HYG / LQD (raw ratio)",           display = display.data_window, precision = 4)
+plot(creditStress, "Credit stress (-ROC of ratio, %)", display = display.data_window, precision = 2)
+plot(usedCount,    "Parts in the average",            display = display.data_window, precision = 0)
+plot(vixStale,     "VIX: chart bars since new bar",   display = display.data_window, precision = 0)
+plot(corStale,     "COR1M: chart bars since new bar", display = display.data_window, precision = 0)
+plot(creditStale,  "Credit: chart bars since new bar", display = display.data_window, precision = 0)
+
+// ----- Table (last bar): every row always present, "n/a — reason" when unavailable -----
+var table dash = table.new(tablePosition(tablePosInput), 3, 7, border_width = 1, bgcolor = chart.bg_color)
+
+// @function One table row: name, value, note. An optional background flags the value cell.
+row(int index, string name, string value, string note, color flag) =>
+    table.cell(dash, 0, index, name,  text_color = chart.fg_color, text_halign = text.align_left,  text_size = size.small)
+    table.cell(dash, 1, index, value, text_color = chart.fg_color, text_halign = text.align_right, text_size = size.small, bgcolor = flag)
+    table.cell(dash, 2, index, note,  text_color = chart.fg_color, text_halign = text.align_left,  text_size = size.small)
 
 if barstate.islast
-    table.cell(dash, 0, 0, "Systemic Stress",  text_halign = text.align_left)
-    table.cell(dash, 1, 0, fmt(systemicStress), text_halign = text.align_right)
+    string missing = ""
+    if vixWanted and not vixUsed
+        missing := addName(missing, NAME_VIX)
+    if corWanted and not corUsed
+        missing := addName(missing, NAME_COR)
+    if creditWanted and not creditUsed
+        missing := addName(missing, NAME_CREDIT)
 
-    table.cell(dash, 0, 1, "VIX Percentile",    text_halign = text.align_left)
-    table.cell(dash, 1, 1, fmt(vixPct),         text_halign = text.align_right)
+    string stressNote = ""
+    color  stressFlag = na
+    if wantedCount == 0
+        stressNote := "n/a — all weights are 0"
+        stressFlag := NA_COLOR
+    else if isComplete
+        stressNote := "all " + str.tostring(wantedCount) + " weighted part(s)"
+    else if na(systemicStress)
+        stressNote := "n/a — missing: " + missing + (allowPartial ? "" : " (set its weight to 0, or allow partial)")
+        stressFlag := NA_COLOR
+    else
+        stressNote := "PARTIAL — " + str.tostring(usedCount) + " of " + str.tostring(wantedCount) + " parts, missing: " + missing
+        stressFlag := WARN_COLOR
 
-    table.cell(dash, 0, 2, "COR1M Percentile",  text_halign = text.align_left)
-    table.cell(dash, 1, 2, fmt(corPct),         text_halign = text.align_right)
+    string impulseNote = "change over " + str.tostring(impulseInput) + " bars"
+    if na(stressImpulse)
+        impulseNote := not na(systemicStress) and not na(stressBefore) and not sameParts ?
+             "n/a — the parts in the average changed within " + str.tostring(impulseInput) + " bars" :
+             "n/a — needs Systemic Stress now and " + str.tostring(impulseInput) + " bars ago"
 
-    row = 3
-    if showComponents
-        table.cell(dash, 0, row, "Credit Percentile", text_halign = text.align_left)
-        table.cell(dash, 1, row, fmt(creditPct),       text_halign = text.align_right)
-        row := row + 1
-
-    table.cell(dash, 0, row, "Stress Impulse",  text_halign = text.align_left)
-    table.cell(dash, 1, row, fmt(stressImpulse), text_halign = text.align_right)
-    row := row + 1
-
-    table.cell(dash, 0, row, "Market Regime", text_halign = text.align_left)
-    table.cell(dash, 1, row, regimeLabel, text_halign = text.align_right, bgcolor = regimeColor, text_color = color.white)
+    row(0, "Systemic Stress", numText(systemicStress), stressNote, stressFlag)
+    row(1, "VIX Percentile", numText(vixPct),
+         partNote(vixWeightInput, vixClose, vixPct, vixValid, lookbackInput, nz(vixStale)),
+         vixWanted and (na(vixPct) or nz(vixStale) > 0) ? WARN_COLOR : na)
+    row(2, "COR1M Percentile", numText(corPct),
+         partNote(corWeightInput, corClose, corPct, corValid, lookbackInput, nz(corStale)),
+         corWanted and (na(corPct) or nz(corStale) > 0) ? WARN_COLOR : na)
+    row(3, "Credit Percentile", numText(creditPct),
+         partNote(creditWeightInput, creditRatio, creditPct, creditValid, lookbackInput + creditRocInput, creditStale),
+         creditWanted and (na(creditPct) or creditStale > 0) ? WARN_COLOR : na)
+    row(4, "Stress Impulse", numText(stressImpulse), impulseNote, na)
+    table.cell(dash, 0, 5, "Market Regime", text_color = chart.fg_color, text_halign = text.align_left, text_size = size.small)
+    table.cell(dash, 1, 5, regimeLabel, text_color = color.white, bgcolor = regimeColor, text_halign = text.align_right, text_size = size.small)
+    table.cell(dash, 2, 5, "thresholds " + str.tostring(calmMaxInput) + " / " + str.tostring(normalMaxInput) + " / " + str.tostring(elevatedMaxInput) + ", feel-chosen",
+         text_color = chart.fg_color, text_halign = text.align_left, text_size = size.small)
+    table.cell(dash, 0, 6, "original approximation, not a published index · each percentile is against its own last " +
+         str.tostring(lookbackInput) + " bars (" + timeframe.period + ")" +
+         (barstate.isconfirmed ? "" : "\nlive bar: values can change until it closes"),
+         text_color = chart.fg_color, text_halign = text.align_left, text_size = size.small)
+    table.merge_cells(dash, 0, 6, 2, 6)
